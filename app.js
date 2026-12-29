@@ -427,14 +427,14 @@ function applySavedHighlights(root, book, chapterIndex) {
     for (const point of selected) {
       if (!point) { group = null; continue; }
       if (group && group.node === point.node && group.end === point.start) group.end = point.end;
-      else { group = { node: point.node, start: point.start, end: point.end }; operations.push(group); }
+      else { group = { node: point.node, start: point.start, end: point.end, id: annotation.id }; operations.push(group); }
     }
   }
   const nodeOrder = new Map(index.nodes.map((node, i) => [node, i]));
   operations.sort((a, b) => (nodeOrder.get(b.node) || 0) - (nodeOrder.get(a.node) || 0) || b.start - a.start);
   for (const op of operations) {
     if (!op.node.isConnected || op.end <= op.start) continue;
-    try { const range = document.createRange(); range.setStart(op.node, op.start); range.setEnd(op.node, op.end); const mark = document.createElement('mark'); mark.className = 'saved-highlight'; range.surroundContents(mark); } catch { /* overlapping annotations are skipped */ }
+    try { const range = document.createRange(); range.setStart(op.node, op.start); range.setEnd(op.node, op.end); const mark = document.createElement('mark'); mark.className = 'saved-highlight'; mark.dataset.id = op.id; range.surroundContents(mark); } catch { /* overlapping annotations are skipped */ }
   }
 }
 
@@ -550,6 +550,8 @@ async function lookupWithAI(word, sentence, lang) {
 }
 
 async function lookupToken(token) {
+  const seq = state.lookupSeq = (state.lookupSeq || 0) + 1;
+  showUnmark(token.closest('mark.saved-highlight')?.dataset.id);
   const word = token.dataset.word || token.textContent; const lang = token.dataset.lang || state.activeBook.language;
   const id = vocabId(lang, word); state.lookupWordKey = id;
   let entry = state.vocab.find(v => v.id === id);
@@ -581,6 +583,7 @@ async function lookupToken(token) {
     let contextTranslation = '';
     if (!aiMeaning && !translation) translation = await translateMyMemory(word, lang, state.settings.targetLanguage).catch(() => '');
     if (sentence) contextTranslation = await translateMyMemory(sentence, lang, state.settings.targetLanguage).catch(() => '');
+    if (!state.vocab.includes(entry)) return;
     if (dict?.phonetic) entry.phonetic = dict.phonetic;
     if (dict?.audio) entry.audio = dict.audio;
     if (dict?.definition) entry.definition = dict.definition;
@@ -589,6 +592,7 @@ async function lookupToken(token) {
     if (contextTranslation) entry.contextTranslation = contextTranslation;
     entry.updatedAt = Date.now(); await persistVocab(entry);
     syncWordDecoration(entry);
+    if (seq !== state.lookupSeq) return;
     $('lookupPhonetic').textContent = entry.phonetic || '';
     $('lookupMeaning').textContent = formatLookupMeaning(entry);
     $('lookupContext').textContent = `${sentence ? `原文：${sentence}` : ''}${contextTranslation ? `\n译文：${contextTranslation}` : ''}`;
@@ -598,6 +602,7 @@ async function lookupToken(token) {
     }
     $('lookupStatus').textContent = `${entry.count >= 2 ? `已遇见 ${entry.count} 次 · 已自动加入学习词本` : `本次为第 ${entry.count} 次查阅 · 再次查阅将自动加入学习词本`}${aiError ? ` · ${aiError}，已尝试免费词典` : ''}`;
   } catch (error) {
+    if (seq !== state.lookupSeq) return;
     $('lookupMeaning').textContent = entry.translation || entry.definition || '暂时无法获取释义。你仍然可以把词条加入本地词本。';
     $('lookupStatus').textContent = error.message || '在线查询失败。';
   }
@@ -627,6 +632,8 @@ async function translateSelectedPassage() {
   if (!phrase || !state.activeBook) return;
   const source = state.activeBook.language;
   const target = state.settings.targetLanguage;
+  const seq = state.lookupSeq = (state.lookupSeq || 0) + 1;
+  state.lookupWordKey = null; showUnmark(null);
   $('lookupWord').textContent = '选中段落';
   $('lookupLang').textContent = `${languageName(source)} → ${languageName(target)}`;
   $('lookupPhonetic').textContent = '';
@@ -640,12 +647,33 @@ async function translateSelectedPassage() {
     let translated = '';
     if (state.aiKey) translated = await translateWithAI(phrase, languageName(source), languageName(target)).catch(() => '');
     if (!translated) translated = await translateMyMemory(phrase, source, target);
+    if (seq !== state.lookupSeq) return;
     $('lookupMeaning').textContent = translated || '接口没有返回译文。';
     $('lookupStatus').textContent = state.aiKey && translated ? 'AI 翻译' : 'MyMemory 免费翻译';
   } catch (error) {
+    if (seq !== state.lookupSeq) return;
     $('lookupMeaning').textContent = error.message || '翻译暂不可用。';
     $('lookupStatus').textContent = '请检查网络或稍后重试。';
   }
+}
+
+function closeLookup() {
+  state.lookupSeq = (state.lookupSeq || 0) + 1; $('lookupCard').hidden = true; state.lookupWordKey = null;
+}
+function showUnmark(id) { state.tappedHighlight = id || null; $('unhighlightButton').hidden = !id; }
+async function removeHighlights(book, ids) {
+  book.highlights = (book.highlights || []).filter(h => !ids.includes(h.id));
+  await persistBook(book);
+}
+async function unhighlight(ids) {
+  if (!ids.length || !state.activeBook) return;
+  await removeHighlights(state.activeBook, ids);
+  showUnmark(null); $('selectionToolbar').hidden = true; window.getSelection()?.removeAllRanges(); renderChapter(false); toast('已取消高亮。');
+}
+async function removeCurrentWord() {
+  const id = state.lookupWordKey; if (!id) return;
+  await dbDelete('vocab', id); state.vocab = state.vocab.filter(v => v.id !== id);
+  closeLookup(); renderChapter(false); toast('已取消翻译和单词标记。');
 }
 
 async function saveCurrentWord(status) {
@@ -691,8 +719,9 @@ function renderNotes() {
   $('emptyNotes').classList.toggle('visible', !notes.length); $('notesList').innerHTML = '';
   for (const note of notes) {
     const card = document.createElement('article'); card.className = 'note-card';
-    card.innerHTML = `<blockquote>${safeText(note.quote)}</blockquote>${note.note ? `<p>${safeText(note.note)}</p>` : ''}<footer><span>${safeText(note.bookTitle)} · ${safeText(note.chapterTitle)} · ${formatDate(note.createdAt)}</span><button>打开原文</button></footer>`;
-    card.querySelector('button').addEventListener('click', () => openBook(note.bookId)); $('notesList').appendChild(card);
+    card.innerHTML = `<blockquote>${safeText(note.quote)}</blockquote>${note.note ? `<p>${safeText(note.note)}</p>` : ''}<footer><span>${safeText(note.bookTitle)} · ${safeText(note.chapterTitle)} · ${formatDate(note.createdAt)}</span><button>打开原文</button><button class="delete-note">取消高亮</button></footer>`;
+    card.querySelector('button').addEventListener('click', () => openBook(note.bookId)); card.querySelector('.delete-note').addEventListener('click', async () => { await removeHighlights(state.books.find(b => b.id === note.bookId), [note.id]); renderNotes(); });
+    $('notesList').appendChild(card);
   }
 }
 
@@ -703,6 +732,9 @@ function showSelectionToolbar() {
   state.selectionTimer = setTimeout(() => {
     const selection = getSelectedText();
     if (!selection || !$('chapterContent').contains(window.getSelection()?.anchorNode)) return;
+    const range = window.getSelection().getRangeAt(0);
+    state.selectedMarks = [...new Set([...$('chapterContent').querySelectorAll('mark.saved-highlight')].filter(m => range.intersectsNode(m)).map(m => m.dataset.id))];
+    $('unhighlightSelection').hidden = !state.selectedMarks.length;
     state.pendingQuote = normaliseSpacing(selection); $('selectionPreview').textContent = state.pendingQuote; $('selectionToolbar').hidden = false; $('lookupCard').hidden = true;
   }, 180);
 }
@@ -801,7 +833,10 @@ function wireEvents() {
   $('nextChapter').addEventListener('click', () => { if (state.currentChapter < state.activeBook.chapters.length - 1) { saveReadProgress(); state.currentChapter++; renderChapter(true); } else { saveReadProgress(); $('readerView').classList.remove('active'); switchView('library'); } });
   $('readerView').addEventListener('scroll', () => { if (!state.activeBook) return; clearTimeout(state.progressTimer); state.progressTimer = setTimeout(saveReadProgress, 450); });
   $('chapterContent').addEventListener('click', e => { const token = e.target.closest('.word-token'); if (token) lookupToken(token); });
-  $('closeLookup').addEventListener('click', () => { $('lookupCard').hidden = true; state.lookupWordKey = null; });
+  $('closeLookup').addEventListener('click', closeLookup);
+  $('removeWordButton').addEventListener('click', removeCurrentWord);
+  $('unhighlightButton').addEventListener('click', () => unhighlight([state.tappedHighlight].filter(Boolean)));
+  $('unhighlightSelection').addEventListener('click', () => unhighlight(state.selectedMarks || []));
   $('saveWordButton').addEventListener('click', () => saveCurrentWord('learning'));
   $('knownWordButton').addEventListener('click', () => saveCurrentWord('known'));
   $('lookupAgainButton').addEventListener('click', reLookupCurrent);
